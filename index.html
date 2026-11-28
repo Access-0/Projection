@@ -1,0 +1,1648 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>PROJECTION 24 — Projection Sorcery</title>
+<style>
+  /* ============================================================
+     PROJECTION 24 — mise en page plein écran, aucun asset externe
+     ============================================================ */
+  html, body {
+    margin: 0; padding: 0;
+    width: 100%; height: 100%;
+    background: #050308;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw; height: 100vh;
+    touch-action: none;              /* indispensable pour le tactile */
+    cursor: crosshair;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<script>
+'use strict';
+/* ============================================================================
+   PROJECTION 24 — inspiré de « Projection Sorcery » (Naoya Zenin, Jujutsu Kaisen)
+   Combattant qui projette ses mouvements sur une pellicule de 24 fps.
+   ----------------------------------------------------------------------------
+   1 fichier, 0 asset externe. Tout est dessiné procéduralement au canvas.
+   Structure du fichier :
+     A. Constantes & réglages d'équilibrage
+     B. Canvas & redimensionnement
+     C. Utilitaires mathématiques
+     D. Audio (Web Audio API, sons synthétisés)
+     E. État global du jeu
+     F. Entrées (souris / tactile / clavier)
+     G. Ennemis & vagues
+     H. Planification (tracé de trajectoire) & exécution (les 24 frames)
+     I. Effets (particules, textes flottants, fantômes, shake, flash)
+     J. Mise à jour par état
+     K. Rendu (fond, pellicule, entités, HUD, écrans)
+     L. Boucle principale
+   ============================================================================ */
+
+
+/* ==========================================================================
+   A. CONSTANTES & ÉQUILIBRAGE
+   ========================================================================== */
+const TOTAL_FRAMES   = 24;        // 24 fps — une projection = 1 seconde
+const EXEC_DURATION  = 1.0;       // durée d'une projection, en secondes
+const PLAN_FOCUS     = 10;        // secondes de "focus" par planification
+const MIN_PATH_LEN   = 70;        // longueur mini d'une trajectoire valide (px)
+const PT_MIN_DIST    = 5;         // distance mini entre deux points tracés
+const PERFECT_W_BASE = 0.90;      // fenêtre PERFECT (en frames), avant zoom par vague
+const GOOD_W_BASE    = 1.80;      // fenêtre GOOD (en frames)
+const STUN_DURATION  = 1.0;       // vulnérabilité après une cassure de projection
+const FILM_BAR_H     = 26;        // hauteur des bandes perforées "pellicule"
+
+// Palette néon
+const COL = {
+  bg:        '#050308',
+  violet:    '#8a2bff',
+  violetDim: '#4b3df0',
+  lavender:  '#b48bff',
+  cyan:      '#4dfff0',
+  cyanDim:   '#6ef3ff',
+  gold:      '#ffd75a',
+  red:       '#ff4d6a',
+  green:     '#57ff8a',
+  white:     '#f5f2ff',
+};
+
+/* ==========================================================================
+   B. CANVAS & REDIMENSIONNEMENT
+   ========================================================================== */
+const canvas = document.getElementById('game');
+const ctx    = canvas.getContext('2d');
+
+let W = 1280, H = 720;    // taille logique (px CSS)
+let DPR = 1;
+let vignetteGrad = null;  // cache de la vignette
+let scanPattern  = null;  // cache du motif de balayage (scanlines)
+
+function rebuildCaches() {
+  // Vignette radiale
+  vignetteGrad = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.42,
+                                          W / 2, H / 2, Math.max(W, H) * 0.78);
+  vignetteGrad.addColorStop(0, 'rgba(0,0,0,0)');
+  vignetteGrad.addColorStop(1, 'rgba(0,0,0,0.62)');
+  // Scanlines : 4 px, une ligne sombre sur quatre
+  const off = document.createElement('canvas');
+  off.width = 4; off.height = 4;
+  const octx = off.getContext('2d');
+  octx.clearRect(0, 0, 4, 4);
+  octx.fillStyle = 'rgba(0,0,0,0.20)';
+  octx.fillRect(0, 3, 4, 1);
+  scanPattern = ctx.createPattern(off, 'repeat');
+}
+
+function resize() {
+  W   = Math.max(320, window.innerWidth);
+  H   = Math.max(240, window.innerHeight);
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width  = Math.floor(W * DPR);
+  canvas.height = Math.floor(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  rebuildCaches();
+  // Clampe les entités dans l'écran
+  if (player) { player.x = clamp(player.x, 30, W - 30); player.y = clamp(player.y, 40, H - 40); }
+  for (const e of enemies) { e.x = clamp(e.x, 20, W - 20); e.y = clamp(e.y, 30, H - 20); }
+}
+window.addEventListener('resize', resize);
+
+/* ==========================================================================
+   C. UTILITAIRES MATHÉMATIQUES
+   ========================================================================== */
+const TAU = Math.PI * 2;
+const clamp = (v, a, b) => v < a ? a : (v > b ? b : v);
+const lerp  = (a, b, t) => a + (b - a) * t;
+const rand  = (a, b) => a + Math.random() * (b - a);
+const dist  = (x1, y1, x2, y2) => Math.hypot(x2 - x1, y2 - y1);
+const easeOutCubic = t => 1 - Math.pow(1 - t, 3);
+
+// Longueur maximale tracée, proportionnée à l'écran (le "1 seconde" de projection)
+function pathMax() { return clamp(Math.min(W, H) * 0.68, 280, 560); }
+
+// Construit un échantillonneur arclength-paramétré sur une polyligne.
+// Retourne { total, sample(frac) -> {x, y, dir} }
+function buildPathSampler(points) {
+  const cum = [0];
+  for (let i = 1; i < points.length; i++) {
+    cum.push(cum[i - 1] + dist(points[i - 1].x, points[i - 1].y, points[i].x, points[i].y));
+  }
+  const total = Math.max(1e-6, cum[cum.length - 1]);
+  return {
+    total,
+    sample(frac) {
+      const d = clamp(frac, 0, 1) * total;
+      let lo = 1, hi = cum.length - 1;
+      while (lo < hi) {                       // recherche dichotomique du segment
+        const mid = (lo + hi) >> 1;
+        if (cum[mid] < d) lo = mid + 1; else hi = mid;
+      }
+      const i = lo;
+      const seg = Math.max(1e-6, cum[i] - cum[i - 1]);
+      const t   = (d - cum[i - 1]) / seg;
+      const a = points[i - 1], b = points[i];
+      return { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t), dir: Math.atan2(b.y - a.y, b.x - a.x) };
+    }
+  };
+}
+
+/* ==========================================================================
+   D. AUDIO — Web Audio API, tout est synthétisé, aucun fichier
+   ========================================================================== */
+const sfx = {
+  ctx: null, master: null, noiseBuf: null,
+
+  // À appeler sur le premier geste utilisateur (politique autoplay des navigateurs)
+  init() {
+    if (this.ctx) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      this.ctx = new AC();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.34;
+      this.master.connect(this.ctx.destination);
+      // Buffer de bruit blanc réutilisable
+      const len = this.ctx.sampleRate;
+      this.noiseBuf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const data = this.noiseBuf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    } catch (e) { this.ctx = null; }
+  },
+  resume() { if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume(); },
+
+  tone(freq, type, dur, vol, slideTo, delay) {
+    if (!this.ctx) return;
+    const t0 = this.ctx.currentTime + (delay || 0);
+    const o  = this.ctx.createOscillator();
+    const g  = this.ctx.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq, t0);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(vol, t0 + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(this.master);
+    o.start(t0); o.stop(t0 + dur + 0.02);
+  },
+  noise(dur, vol, freq, q, delay) {
+    if (!this.ctx) return;
+    const t0 = this.ctx.currentTime + (delay || 0);
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuf; src.loop = true;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass'; bp.frequency.value = freq || 800; bp.Q.value = q || 0.9;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(vol, t0 + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(bp); bp.connect(g); g.connect(this.master);
+    src.start(t0); src.stop(t0 + dur + 0.02);
+  },
+
+  uiStart()   { this.tone(520, 'square', 0.09, 0.18, 780); this.tone(1040, 'triangle', 0.18, 0.22, 1560, 0.07); },
+  frameTick() { this.tone(1900, 'square', 0.016, 0.045); },                       // tic de projecteur
+  sketchPt()  { this.tone(1200 + Math.random() * 300, 'sine', 0.02, 0.05); },
+  execute()   { this.noise(0.34, 0.30, 1600, 0.6); this.tone(220, 'sawtooth', 0.34, 0.20, 660); },
+  perfect()   { this.tone(1318, 'triangle', 0.30, 0.42); this.tone(1975, 'sine', 0.34, 0.30, null, 0.05); },
+  good()      { this.tone(880, 'triangle', 0.17, 0.28); },
+  miss()      { this.tone(170, 'sawtooth', 0.34, 0.36, 58); this.noise(0.22, 0.26, 420, 1.4); },
+  kill()      { this.noise(0.30, 0.46, 950, 0.8); this.tone(95, 'sine', 0.40, 0.65, 36); this.tone(1500, 'square', 0.08, 0.14, 640); },
+  waveClear() { this.tone(660, 'triangle', 0.16, 0.30); this.tone(990, 'triangle', 0.22, 0.30, null, 0.12); this.tone(1320, 'triangle', 0.30, 0.32, null, 0.24); },
+  waveStart() { this.tone(196, 'sawtooth', 0.5, 0.22, 392); this.noise(0.4, 0.14, 700, 0.8); },
+  gameOver()  { this.tone(220, 'sawtooth', 1.3, 0.34, 55); this.tone(110, 'sine', 1.5, 0.34, 36, 0.15); },
+};
+
+/* ==========================================================================
+   E. ÉTAT GLOBAL DU JEU
+   ========================================================================== */
+const STATE = {
+  TITLE: 'title', WAVE_INTRO: 'waveintro', PLANNING: 'planning',
+  EXECUTING: 'executing', STUN: 'stun', WAVE_CLEAR: 'waveclear',
+  GAMEOVER: 'gameover',
+};
+
+let state      = STATE.TITLE;
+let stateT     = 0;          // temps écoulé dans l'état courant
+let score      = 0;
+let combo      = 0;
+let bestCombo  = 0;
+let comboPop   = 0;          // impulsion d'affichage du combo
+let wave       = 1;
+let kills      = 0;
+let bestScore  = 0;          // "en mémoire" volontairement (pas de localStorage)
+let newRecord  = false;
+
+let player     = null;       // {x, y, dir, lean}
+let enemies    = [];
+let particles  = [];
+let floaters   = [];         // textes flottants ("PERFECT", "+150"...)
+let ghosts     = [];         // frames fantômes du joueur pendant la projection
+let dust       = [];         // poussière d'arrière-plan (ambient)
+let scratches  = [];         // rayures verticales "pellicule rayée"
+let scratchTimer = 2;
+
+let sketching  = false;      // en train de tracer la trajectoire ?
+let sketchPts  = [];
+let sketchLen  = 0;
+let capHit     = false;      // limite de longueur atteinte pendant le tracé
+let capFlash   = 0;          // flash "LIMITE" affiché brièvement
+let focus      = PLAN_FOCUS; // jauge de concentration (planification)
+
+let exec       = null;       // données de la projection en cours
+let lastResult = null;       // dernier grade de marqueur ('PERFECT' / 'GOOD') — brise la garde des Sentinelles
+let hitstop    = 0;          // gel d'image (freeze frame) sur un kill
+let shake      = 0;          // amplitude du tremblement d'écran
+let flashWhite = 0;          // flash blanc global (kill)
+let flashViolet= 0;          // flash violet global (cassure de projection)
+let stunT      = 0;
+let bannerT    = 0;          // durée restante des bannières (vague / purge)
+let waveClearBonus = 150;    // bonus affiché sur la bannière de purge
+let timeScaleFx= 1;          // léger "breath" de ralenti sur le fond en planning
+let titleTime  = 0;
+let hintFlash  = null;       // {text, t}
+
+let mouseX = W / 2, mouseY = H / 2;
+let activePointerId = null;
+
+// Meilleur score conservé en mémoire de session uniquement (spec : "en mémoire")
+// Volontairement PAS de localStorage.
+
+/* ==========================================================================
+   F. ENTITÉS : JOUEUR, ENNEMIS, VAGUES
+   ========================================================================== */
+function makePlayer() {
+  return { x: W / 2, y: H * 0.62, dir: -Math.PI / 2, lean: 0 };
+}
+
+const ENEMY_TYPES = {
+  grunt:  { name: 'Gronde',    r: 15, score: 100 },
+  runner: { name: 'Spectre',   r: 12, score: 150 },
+  warden: { name: 'Sentinelle',r: 19, score: 250 }, // bloquée : tombe uniquement sur PERFECT
+};
+
+function enemyStats(type, w) {
+  if (type === 'runner') return { speed: Math.min(128, 74 + w * 8),  wobble: 0.55 };
+  if (type === 'warden') return { speed: Math.min(64,  30 + w * 4),  wobble: 0.0  };
+  return                        { speed: Math.min(92,  42 + w * 6),  wobble: 0.35 };
+}
+
+// Fenêtres de timing resserrées à chaque vague
+function timingScale() { return Math.max(0.55, 1 - 0.07 * (wave - 1)); }
+function perfectWin()  { return PERFECT_W_BASE * timingScale(); }
+function goodWin()     { return GOOD_W_BASE    * timingScale(); }
+
+function waveComposition(w) {
+  const comp = [];
+  const grunts = Math.min(2 + w, 7);
+  for (let i = 0; i < grunts; i++) comp.push('grunt');
+  if (w >= 2) { const n = Math.min(w - 1, 4); for (let i = 0; i < n; i++) comp.push('runner'); }
+  if (w >= 4) { const n = Math.min(w - 3, 3); for (let i = 0; i < n; i++) comp.push('warden'); }
+  return comp;
+}
+
+function spawnPointAwayFromPlayer(minDist) {
+  let best = null;
+  for (let tries = 0; tries < 16; tries++) {
+    const edge = (Math.random() * 4) | 0;
+    let x, y;
+    if (edge === 0)      { x = rand(30, W - 30); y = FILM_BAR_H + 24; }
+    else if (edge === 1) { x = rand(30, W - 30); y = H - 30; }
+    else if (edge === 2) { x = 24;                y = rand(FILM_BAR_H + 20, H - 24); }
+    else                 { x = W - 24;            y = rand(FILM_BAR_H + 20, H - 24); }
+    const d = dist(x, y, player.x, player.y);
+    if (d >= minDist) return { x, y };
+    if (!best || d > best.d) best = { x, y, d };
+  }
+  return best || { x: 30, y: FILM_BAR_H + 30 };
+}
+
+function spawnWave(w) {
+  enemies.length = 0;
+  const comp = waveComposition(w);
+  comp.forEach((type, i) => {
+    const p = spawnPointAwayFromPlayer(250);
+    const st = enemyStats(type, w);
+    enemies.push({
+      type, x: p.x, y: p.y, r: ENEMY_TYPES[type].r,
+      speed: st.speed, wobble: st.wobble,
+      phase: Math.random() * TAU,
+      spawnT: 0.7 + i * 0.14,   // matérialisation décalée (effet glitch)
+      state: 'alive', deathT: 0,
+      hitFlash: 0,
+    });
+  });
+}
+
+function aliveEnemies() { let n = 0; for (const e of enemies) if (e.state === 'alive') n++; return n; }
+
+function startGame() {
+  score = 0; combo = 0; bestCombo = 0; comboPop = 0;
+  wave = 1; kills = 0; newRecord = false;
+  player = makePlayer();
+  particles.length = 0; floaters.length = 0; ghosts.length = 0;
+  enemies.length = 0;
+  sketching = false; exec = null; lastResult = null;
+  hitstop = 0; shake = 0; flashWhite = 0; flashViolet = 0;
+  beginWave(1);
+}
+
+function beginWave(w) {
+  wave = w;
+  spawnWave(w);
+  state = STATE.WAVE_INTRO; stateT = 0; bannerT = 1.7;
+  sfx.waveStart();
+}
+
+function gameOver() {
+  state = STATE.GAMEOVER; stateT = 0;
+  flashWhite = 0.7; shake = 16;
+  spawnPixelBurst(player.x, player.y, ['#f5f2ff', '#b48bff', '#8a2bff', '#ffd75a'], 60, 320);
+  sfx.gameOver();
+  newRecord = score > bestScore;
+  if (newRecord) bestScore = score;
+}
+
+/* ==========================================================================
+   G. PLANIFICATION & EXÉCUTION (le cœur du jeu)
+   ========================================================================== */
+function currentFrame() {
+  if (!exec) return 0;
+  return clamp(exec.t / EXEC_DURATION, 0, 1) * TOTAL_FRAMES;
+}
+
+function makeMarkerFractions(n) {
+  const margin = 0.18;
+  if (n <= 1) return [0.5];
+  const out = [];
+  for (let i = 0; i < n; i++) out.push(margin + (1 - 2 * margin) * (i / (n - 1)));
+  return out;
+}
+
+function buildMarkers(sampler) {
+  const L = sampler.total;
+  const n = L < 230 ? 2 : (L < 400 ? 3 : 4);
+  return makeMarkerFractions(n).map(f => ({
+    frac: f, frame: f * TOTAL_FRAMES,
+    result: null, fadeT: 0, pop: 0,
+  }));
+}
+
+function startExecution() {
+  const pts = sketchPts.slice();
+  const sampler = buildPathSampler(pts);
+  exec = {
+    points: pts, sampler,
+    markers: buildMarkers(sampler),
+    t: 0, frameParity: 0,
+  };
+  sketching = false; activePointerId = null;
+  sketchPts = []; sketchLen = 0; capHit = false;
+  lastResult = null;
+  state = STATE.EXECUTING; stateT = 0;
+  const s = sampler.sample(0);
+  player.dir = s.dir;
+  player.lean = 1;
+  sfx.execute();
+}
+
+function endExecution() {
+  exec = null;
+  player.lean = 0;
+  if (aliveEnemies() === 0) {
+    // Vague purgée : bonus et bannière
+    const bonus = 150 * wave;
+    score += bonus;
+    state = STATE.WAVE_CLEAR; stateT = 0; bannerT = 2.1;
+    waveClearBonus = bonus;
+    sfx.waveClear();
+  } else {
+    state = STATE.PLANNING; stateT = 0;
+    focus = PLAN_FOCUS;
+  }
+}
+
+function resolveMarker(m, grade) {
+  m.result = grade; m.fadeT = 1.0; m.pop = 1;
+  const s = exec.sampler.sample(m.frac);
+  if (grade === 'PERFECT') {
+    score += 50; lastResult = 'PERFECT';
+    addFloater(s.x, s.y - 34, 'PERFECT', COL.gold, 26, true);
+    sfx.perfect();
+  } else {
+    score += 20; lastResult = 'GOOD';
+    addFloater(s.x, s.y - 30, 'GOOD', COL.cyanDim, 20);
+    sfx.good();
+  }
+}
+
+// Cassure de la projection : le joueur reste immobile et vulnérable
+function breakProjection(reason) {
+  if (state !== STATE.EXECUTING) return;
+  combo = 0;
+  lastResult = null;
+  state = STATE.STUN; stateT = 0; stunT = STUN_DURATION;
+  exec = null;
+  player.lean = 0;
+  shake = Math.max(shake, 11);
+  flashViolet = 0.55;
+  // Choc radial : repousse les ennemis proches (la cassure n'est pas un suicide garanti)
+  for (const e of enemies) {
+    if (e.state !== 'alive') continue;
+    const d = dist(e.x, e.y, player.x, player.y);
+    if (d < 170) {
+      const ang = d > 0.001 ? Math.atan2(e.y - player.y, e.x - player.x) : Math.random() * TAU;
+      e.x = clamp(player.x + Math.cos(ang) * 170, 24, W - 24);
+      e.y = clamp(player.y + Math.sin(ang) * 170, FILM_BAR_H + 16, H - 20);
+    }
+  }
+  addFloater(player.x, player.y - 46, 'PROJECTION CASSÉE', COL.red, 24, true);
+  if (reason) addFloater(player.x, player.y - 20, reason, '#ffb3c2', 13);
+  spawnGlitchBurst(player.x, player.y);
+  sfx.miss();
+}
+
+// Clic / Espace pendant la projection — résolution du timing
+function timingClick() {
+  if (state !== STATE.EXECUTING || !exec) return;
+  const cf = currentFrame();
+  let target = null, bestD = Infinity;
+  for (const m of exec.markers) {
+    if (m.result) continue;
+    const d = Math.abs(m.frame - cf);
+    if (d < bestD) { bestD = d; target = m; }
+  }
+  if (!target) return;                    // tous les marqueurs résolus : clic gratuit
+  if (bestD <= perfectWin())      resolveMarker(target, 'PERFECT');
+  else if (bestD <= goodWin())    resolveMarker(target, 'GOOD');
+  else                            breakProjection('HORS TEMPS');
+}
+
+function killEnemy(e) {
+  e.state = 'dying'; e.deathT = 0.55; e.hitFlash = 1;
+  const gained = (ENEMY_TYPES[e.type].score) + 50 * combo;
+  score += gained;
+  kills++;
+  combo++;
+  bestCombo = Math.max(bestCombo, combo);
+  comboPop = 1;
+  addFloater(e.x, e.y - 26, '+' + gained, COL.white, 17);
+  spawnKillBurst(e);
+  hitstop    = 0.085;       // freeze frame
+  flashWhite = Math.max(flashWhite, 0.30);
+  shake      = Math.max(shake, 8);
+  sfx.kill();
+}
+
+/* ==========================================================================
+   H. EFFETS — particules, fantômes, textes flottants, glitch
+   ========================================================================== */
+function addFloater(x, y, text, color, size, chromatic) {
+  floaters.push({ x, y, text, color, size: size || 16, t: 0, life: 1.15, chromatic: !!chromatic });
+}
+function addParticle(p) { particles.push(p); }
+
+function spawnPixelBurst(x, y, palette, n, power) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * TAU, sp = rand(40, power || 240);
+    addParticle({
+      kind: 'pixel', x, y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 40,
+      size: rand(2, 6), color: palette[(Math.random() * palette.length) | 0],
+      t: 0, life: rand(0.45, 0.95), grav: 620,
+    });
+  }
+}
+function spawnKillBurst(e) {
+  const palettes = {
+    grunt:  ['#c07bff', '#8a2bff', '#3a1c5e', '#f5f2ff'],
+    runner: ['#4dfff0', '#1c8a80', '#0b3a38', '#f5f2ff'],
+    warden: ['#ffc44d', '#8a6a1c', '#3a2c0e', '#f5f2ff'],
+  };
+  spawnPixelBurst(e.x, e.y, palettes[e.type] || palettes.grunt, 46, 300);
+  // Tranches horizontales déplacées (désintégration glitch)
+  for (let i = 0; i < 5; i++) {
+    addParticle({
+      kind: 'slice', x: e.x + rand(-14, 14), y: e.y + rand(-16, 16),
+      vx: rand(-160, 160), vy: rand(-60, 60),
+      w: rand(18, 52), h: rand(2, 5),
+      color: palettes[e.type][0], t: 0, life: rand(0.3, 0.55), grav: 0,
+    });
+  }
+  // Flash slash en croix
+  for (let i = 0; i < 2; i++) {
+    addParticle({
+      kind: 'slash', x: e.x, y: e.y, vx: 0, vy: 0,
+      angle: rand(0, TAU), len: rand(46, 78),
+      t: 0, life: 0.28, grav: 0,
+    });
+  }
+}
+function spawnGlitchBurst(x, y) {
+  for (let i = 0; i < 26; i++) {
+    addParticle({
+      kind: 'pixel', x: x + rand(-10, 10), y: y + rand(-16, 16),
+      vx: rand(-180, 180), vy: rand(-140, 140),
+      size: rand(2, 5), color: i % 3 === 0 ? '#ff4d6a' : (i % 3 === 1 ? '#8a2bff' : '#f5f2ff'),
+      t: 0, life: rand(0.3, 0.7), grav: 200,
+    });
+  }
+}
+// Lignes de vitesse derrière le joueur pendant la projection
+function spawnSpeedLine(x, y, dir) {
+  const a = dir + Math.PI + rand(-0.4, 0.4);
+  const sp = rand(260, 460);
+  addParticle({
+    kind: 'streak', x: x + rand(-6, 6), y: y + rand(-10, 10),
+    vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+    len: rand(14, 34), color: Math.random() < 0.5 ? '#b48bff' : '#6ef3ff',
+    t: 0, life: rand(0.18, 0.34), grav: 0,
+  });
+}
+function initDust() {
+  dust = [];
+  for (let i = 0; i < 46; i++) {
+    dust.push({ x: Math.random() * W, y: Math.random() * H, s: rand(0.5, 2.0), sp: rand(4, 14), ph: Math.random() * TAU });
+  }
+}
+
+/* ==========================================================================
+   I. ENTRÉES — souris, tactile (pointer events), clavier
+   ========================================================================== */
+function canvasPos(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
+}
+
+// --- Zone cliquable du bouton principal (titre / game over) ---
+function mainButtonRect() {
+  const w = 300, h = 58;
+  if (state === STATE.TITLE) return { x: W / 2 - w / 2, y: H - FILM_BAR_H - 76, w, h };
+  if (state === STATE.GAMEOVER) {
+    const cy = H * 0.115;
+    const goSize = Math.min(80, W * 0.1, H * 0.14);
+    const recordY = cy + goSize * 1.28 + 128 + 24;
+    return { x: W / 2 - w / 2, y: Math.min(H - FILM_BAR_H - 74, recordY + 24), w, h };
+  }
+  return null;
+}
+const inRect = (p, r) => r && p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+
+function onPointerDown(e) {
+  e.preventDefault();
+  sfx.init(); sfx.resume();
+  const p = canvasPos(e);
+  mouseX = p.x; mouseY = p.y;
+
+  if (state === STATE.TITLE) {         // un clic n'importe où démarre
+    sfx.uiStart(); startGame(); return;
+  }
+  if (state === STATE.GAMEOVER) {
+    if (inRect(p, mainButtonRect()) && stateT > 0.6) { sfx.uiStart(); startGame(); }
+    return;
+  }
+  if (state === STATE.PLANNING && activePointerId === null) {
+    activePointerId = e.pointerId;
+    sketching = true;
+    sketchPts = [{ x: player.x, y: player.y }];
+    sketchLen = 0; capHit = false;
+  } else if (state === STATE.EXECUTING) {
+    timingClick();
+  }
+}
+function onPointerMove(e) {
+  const p = canvasPos(e);
+  mouseX = p.x; mouseY = p.y;
+  if (!sketching || e.pointerId !== activePointerId) return;
+  const last = sketchPts[sketchPts.length - 1];
+  const d = dist(last.x, last.y, p.x, p.y);
+  if (d >= PT_MIN_DIST) {
+    if (sketchLen + d > pathMax()) { capHit = true; capFlash = 1.4; return; }
+    sketchPts.push({ x: p.x, y: p.y });
+    sketchLen += d;
+    if (sketchPts.length % 3 === 0) sfx.sketchPt();
+  }
+}
+function onPointerUp(e) {
+  if (sketching && e.pointerId === activePointerId) {
+    sketching = false; activePointerId = null;
+    if (sketchLen >= MIN_PATH_LEN) startExecution();
+    else {
+      hintFlash = { text: 'TRAJECTOIRE TROP COURTE — tracez plus loin', t: 1.4 };
+      sketchPts = []; sketchLen = 0;
+    }
+  } else if (activePointerId === e.pointerId) {
+    activePointerId = null;
+  }
+}
+function cancelSketch() {
+  sketching = false; activePointerId = null;
+  sketchPts = []; sketchLen = 0; capHit = false;
+}
+
+canvas.addEventListener('pointerdown', onPointerDown, { passive: false });
+window.addEventListener('pointermove', onPointerMove, { passive: false });
+window.addEventListener('pointerup',   onPointerUp,   { passive: false });
+window.addEventListener('pointercancel', onPointerUp, { passive: false });
+canvas.addEventListener('contextmenu', e => { e.preventDefault(); if (state === STATE.PLANNING) cancelSketch(); });
+
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') {
+    e.preventDefault();
+    sfx.init(); sfx.resume();
+    if (state === STATE.TITLE)         { sfx.uiStart(); startGame(); }
+    else if (state === STATE.GAMEOVER) { if (stateT > 0.6) { sfx.uiStart(); startGame(); } }
+    else if (state === STATE.EXECUTING) timingClick();
+    return;
+  }
+  if (e.code === 'Escape' && state === STATE.PLANNING) cancelSketch();
+});
+
+/* ==========================================================================
+   J. MISE À JOUR PAR ÉTAT
+   ========================================================================== */
+function updateEnemies(dt, withContact) {
+  // Séparation douce entre ennemis (évite la superposition)
+  for (let i = 0; i < enemies.length; i++) {
+    const a = enemies[i];
+    if (a.state !== 'alive') continue;
+    for (let j = i + 1; j < enemies.length; j++) {
+      const b = enemies[j];
+      if (b.state !== 'alive') continue;
+      const d = dist(a.x, a.y, b.x, b.y), minD = a.r + b.r - 2;
+      if (d > 0.001 && d < minD) {
+        const push = (minD - d) * 0.42, nx = (b.x - a.x) / d, ny = (b.y - a.y) / d;
+        a.x -= nx * push; a.y -= ny * push;
+        b.x += nx * push; b.y += ny * push;
+      }
+    }
+  }
+  for (const e of enemies) {
+    if (e.state === 'dying') {
+      e.deathT -= dt;
+      e.x += Math.sin(e.deathT * 40) * 0.6; // tremblement de désintégration
+      continue;
+    }
+    if (e.spawnT > 0) { e.spawnT -= dt; continue; }   // matérialisation en cours
+    const dx = player.x - e.x, dy = player.y - e.y;
+    const d = Math.max(0.001, Math.hypot(dx, dy));
+    // Légère oscillation de marche (sauf Sentinelle, inexorable)
+    const wob = Math.sin(performance.now() * 0.0013 + e.phase) * (e.wobble || 0);
+    const ang = Math.atan2(dy, dx) + wob;
+    e.x += Math.cos(ang) * e.speed * dt;
+    e.y += Math.sin(ang) * e.speed * dt;
+
+    if (withContact && dist(e.x, e.y, player.x, player.y) < e.r + 16) {
+      if (state === STATE.EXECUTING) {
+        // Sentinelle : la garde ne cède que sur PERFECT
+        if (e.type === 'warden' && lastResult !== 'PERFECT') {
+          breakProjection('GARDE TENUE — visez un PERFECT');
+          return;
+        }
+        killEnemy(e);
+      } else if (state === STATE.STUN) {
+        gameOver(); return;
+      }
+    }
+  }
+  // Nettoyage des ennemis désintégrés
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    if (enemies[i].state === 'dying' && enemies[i].deathT <= 0) enemies.splice(i, 1);
+  }
+}
+
+function updateEffects(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.t += dt;
+    if (p.t >= p.life) { particles.splice(i, 1); continue; }
+    p.vy += (p.grav || 0) * dt;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+  }
+  for (let i = floaters.length - 1; i >= 0; i--) {
+    const f = floaters[i];
+    f.t += dt; f.y -= 34 * dt;
+    if (f.t >= f.life) floaters.splice(i, 1);
+  }
+  for (let i = ghosts.length - 1; i >= 0; i--) {
+    ghosts[i].t += dt;
+    if (ghosts[i].t >= ghosts[i].life) ghosts.splice(i, 1);
+  }
+}
+
+function updateAmbient(dt) {
+  for (const d of dust) {
+    d.y -= d.sp * dt; d.ph += dt * 2;
+    if (d.y < FILM_BAR_H) { d.y = H + 2; d.x = Math.random() * W; }
+  }
+  scratchTimer -= dt;
+  if (scratchTimer <= 0) { scratchTimer = rand(2.2, 5.0); scratches.push({ x: Math.random() * W, t: 0.42 }); }
+  for (let i = scratches.length - 1; i >= 0; i--) { scratches[i].t -= dt; if (scratches[i].t <= 0) scratches.splice(i, 1); }
+}
+
+function update(dt) {
+  stateT += dt;
+  updateAmbient(dt);
+  updateEffects(dt);
+  comboPop   = Math.max(0, comboPop   - dt * 2.6);
+  flashWhite = Math.max(0, flashWhite - dt * 1.9);
+  flashViolet= Math.max(0, flashViolet- dt * 1.6);
+  capFlash   = Math.max(0, capFlash   - dt);
+  if (hintFlash) { hintFlash.t -= dt; if (hintFlash.t <= 0) hintFlash = null; }
+
+  switch (state) {
+    case STATE.TITLE:
+      titleTime += dt;
+      break;
+
+    case STATE.WAVE_INTRO:
+      for (const e of enemies) if (e.spawnT > 0) e.spawnT -= dt; // matérialisation visible
+      bannerT -= dt;
+      if (bannerT <= 0) { state = STATE.PLANNING; stateT = 0; focus = PLAN_FOCUS; }
+      break;
+
+    case STATE.PLANNING:
+      // Temps ARRÊTÉ : les ennemis ne bougent pas. Le focus s'épuise.
+      focus -= dt;
+      if (focus <= 0) {
+        if (sketching && sketchLen >= MIN_PATH_LEN) { startExecution(); }
+        else { cancelSketch(); focus = PLAN_FOCUS; hintFlash = { text: 'CONCENTREZ-VOUS…', t: 1.2 }; }
+      }
+      break;
+
+    case STATE.EXECUTING: {
+      exec.t += dt;
+      const cf  = currentFrame();
+      const dur = clamp(exec.t / EXEC_DURATION, 0, 1);
+      const s   = exec.sampler.sample(dur);
+      // Direction lissée + inclinaison avant pendant la ruée
+      let dAng = s.dir - player.dir;
+      while (dAng >  Math.PI) dAng -= TAU;
+      while (dAng < -Math.PI) dAng += TAU;
+      player.dir  += dAng * Math.min(1, dt * 18);
+      player.x     = s.x; player.y = s.y;
+      player.lean  = 1;
+      // Tic de projecteur toutes les 2 frames
+      const parity = Math.floor(cf) % 2;
+      if (parity !== exec.frameParity) { exec.frameParity = parity; sfx.frameTick(); }
+      // Après-images + lignes de vitesse
+      ghosts.push({ x: player.x, y: player.y, dir: player.dir, t: 0, life: 0.5 });
+      for (let i = 0; i < 2; i++) spawnSpeedLine(player.x, player.y, s.dir);
+      // Auto-miss des marqueurs dépassés sans clic
+      for (const m of exec.markers) {
+        m.fadeT = Math.max(0, m.fadeT - dt); m.pop = Math.max(0, m.pop - dt * 3);
+        if (!m.result && cf > m.frame + goodWin()) {
+          m.result = 'MISS';
+          breakProjection('FRAME RATÉE');
+          break;
+        }
+      }
+      if (state === STATE.EXECUTING) {   // breakProjection peut avoir changé l'état
+        updateEnemies(dt, true);
+        if (exec && exec.t >= EXEC_DURATION) endExecution();
+      }
+      break;
+    }
+
+    case STATE.STUN:
+      stunT -= dt;
+      updateEnemies(dt, true);           // le temps reprend : danger !
+      if (state === STATE.STUN && stunT <= 0) { state = STATE.PLANNING; stateT = 0; focus = PLAN_FOCUS; }
+      break;
+
+    case STATE.WAVE_CLEAR:
+      bannerT -= dt;
+      if (bannerT <= 0) beginWave(wave + 1);
+      break;
+
+    case STATE.GAMEOVER:
+      break;
+  }
+}
+
+/* ==========================================================================
+   K. RENDU
+   ========================================================================== */
+function txt(str, x, y, size, color, align, weight, font, alpha) {
+  ctx.save();
+  ctx.globalAlpha = alpha == null ? 1 : alpha;
+  ctx.font = (weight || 700) + ' ' + size + 'px ' + (font || 'ui-monospace, "Courier New", monospace');
+  ctx.textAlign = align || 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+  ctx.restore();
+}
+function txtChromatic(str, x, y, size, font) {
+  ctx.save();
+  ctx.font = '900 ' + size + 'px ' + (font || '"Arial Black", Impact, sans-serif');
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ff2ea6'; ctx.fillText(str, x - 2.5, y + 1);
+  ctx.fillStyle = '#22e6ff'; ctx.fillText(str, x + 2.5, y - 1);
+  ctx.fillStyle = '#f5f2ff'; ctx.fillText(str, x, y);
+  ctx.restore();
+}
+function roundRectPath(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+// ---------- Fond ----------
+function drawBackground(t) {
+  // Dégradé profond noir → indigo
+  const g = ctx.createRadialGradient(W / 2, H * 0.34, 40, W / 2, H * 0.5, Math.max(W, H) * 0.85);
+  g.addColorStop(0, '#150a2e');
+  g.addColorStop(0.45, '#0c0619');
+  g.addColorStop(1, '#050308');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // Halo violet haut-centre (projecteur)
+  const halo = ctx.createRadialGradient(W / 2, -80, 10, W / 2, -80, H * 0.9);
+  halo.addColorStop(0, 'rgba(138,43,255,0.30)');
+  halo.addColorStop(1, 'rgba(138,43,255,0)');
+  ctx.fillStyle = halo;
+  ctx.fillRect(0, 0, W, H);
+
+  // Grille subtile
+  ctx.save();
+  ctx.strokeStyle = 'rgba(122,92,255,0.055)';
+  ctx.lineWidth = 1;
+  const step = 72;
+  ctx.beginPath();
+  for (let x = (W / 2) % step; x <= W; x += step) { ctx.moveTo(x, FILM_BAR_H); ctx.lineTo(x, H); }
+  for (let y = (H / 2) % step; y <= H; y += step) { ctx.moveTo(0, y); ctx.lineTo(W, y); }
+  ctx.stroke();
+  ctx.restore();
+
+  // Kanji géants en filigrane
+  ctx.save();
+  ctx.globalAlpha = 0.045;
+  ctx.fillStyle = '#b48bff';
+  ctx.font = '900 ' + Math.floor(H * 0.42) + 'px "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif CJK JP", serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('投影', W * 0.18, H * 0.42);
+  ctx.fillText('残像', W * 0.84, H * 0.62);
+  ctx.restore();
+
+  // Poussière ambiante
+  for (const d of dust) {
+    const a = 0.25 + 0.2 * Math.sin(d.ph);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = '#cbb8ff';
+    ctx.fillRect(d.x, d.y, d.s, d.s);
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ---------- Bandes de pellicule (sprockets) ----------
+function drawFilmBars(t, frameNo) {
+  ctx.save();
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, W, FILM_BAR_H);
+  ctx.fillRect(0, H - FILM_BAR_H, W, FILM_BAR_H);
+  // Perforations
+  const holeW = 13, holeH = 9, gap = 32;
+  ctx.fillStyle = 'rgba(245,242,255,0.16)';
+  for (let x = 18; x < W - 10; x += gap + holeW) {
+    roundRectPath(x, (FILM_BAR_H - holeH) / 2, holeW, holeH, 2.5); ctx.fill();
+    roundRectPath(x, H - FILM_BAR_H + (FILM_BAR_H - holeH) / 2, holeW, holeH, 2.5); ctx.fill();
+  }
+  // Inscriptions minuscules de pellicule
+  ctx.font = '700 9px ui-monospace, monospace';
+  ctx.fillStyle = 'rgba(180,139,255,0.55)';
+  ctx.textAlign = 'left';  ctx.textBaseline = 'middle';
+  ctx.fillText('PROJECTION 24 · 35MM', 8, FILM_BAR_H / 2);
+  ctx.textAlign = 'right';
+  ctx.fillText('PHOTOGRAMME ' + String(frameNo).padStart(4, '0'), W - 8, FILM_BAR_H / 2);
+  // Liserés néon
+  ctx.fillStyle = 'rgba(138,43,255,0.5)';
+  ctx.fillRect(0, FILM_BAR_H - 1, W, 1);
+  ctx.fillRect(0, H - FILM_BAR_H, W, 1);
+  ctx.restore();
+}
+
+// ---------- Personnage joueur (pixel art procédural, kimono + cheveux blonds) ---
+function drawPlayerShape(alpha, ghost, leanAmt) {
+  // Silhouette dessinée dans un repère local : +x = face tournée à droite
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  const robe   = ghost ? '#5a3dff' : '#161c3a';
+  const robeLo = ghost ? '#4729d6' : '#0f1430';
+  const obi    = ghost ? '#8a5cff' : '#c93a6e';
+  const obiHi  = ghost ? '#a97fff' : '#ff5da2';
+  const hair   = ghost ? '#6a4dff' : '#ffd75a';
+  const hairLo = ghost ? '#5533e0' : '#d9a92e';
+  const rim    = ghost ? '#b48bff' : '#7a5cff';
+  const skin   = ghost ? '#4b2ea8' : '#12162e';
+  const eye    = ghost ? '#d8ccff' : '#7ef9ff';
+
+  // Katana dans le dos (lame + poignée) — silhouette emblématique
+  ctx.save();
+  ctx.rotate(-0.62);
+  ctx.fillStyle = ghost ? '#6a4dff' : '#cdd6ff';
+  ctx.fillRect(-17, -2, 26, 2.6);
+  ctx.fillStyle = ghost ? '#4126b0' : '#232030';
+  ctx.fillRect(9, -2.3, 6, 3.2);
+  ctx.restore();
+
+  // Écharpe fluide derrière (visible surtout pendant la ruée)
+  if (!ghost && player && player.lean > 0.4) {
+    const wave = Math.sin(performance.now() * 0.02) * 2;
+    ctx.fillStyle = 'rgba(138,43,255,0.85)';
+    ctx.beginPath();
+    ctx.moveTo(-8, -10);
+    ctx.lineTo(-26 - wave, -13 + wave);
+    ctx.lineTo(-20 - wave * 0.5, -6 + wave);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = 'rgba(255,93,162,0.6)';
+    ctx.beginPath();
+    ctx.moveTo(-8, -8);
+    ctx.lineTo(-19 - wave, -4 - wave);
+    ctx.lineTo(-14, -2);
+    ctx.closePath(); ctx.fill();
+  }
+
+  // Hakama (bas) — triangles déchiquetés
+  ctx.fillStyle = robeLo;
+  ctx.fillRect(-10, 8, 20, 5);
+  ctx.fillRect(-11, 13, 6, 5);
+  ctx.fillRect(-3.5, 13, 7, 6);
+  ctx.fillRect(4, 13, 6, 5);
+  // Pieds
+  ctx.fillStyle = ghost ? robeLo : '#0b0f22';
+  ctx.fillRect(-9, 18, 6, 3);
+  ctx.fillRect(3, 18, 6, 3);
+  // Torse (haori)
+  ctx.fillStyle = robe;
+  ctx.fillRect(-9, -9, 18, 17);
+  // Liseré néon sur le flanc
+  ctx.fillStyle = rim;
+  ctx.globalAlpha *= 0.9; ctx.fillRect(-9, -9, 2, 17); ctx.globalAlpha /= 0.9;
+  // Obi (ceinture) + nœud
+  ctx.fillStyle = obi;
+  ctx.fillRect(-9, 3, 18, 4.5);
+  ctx.fillStyle = obiHi;
+  ctx.fillRect(-2.2, 3, 4.4, 4.5);
+  // Tête (visage dans l'ombre)
+  ctx.fillStyle = skin;
+  ctx.fillRect(-6.5, -16, 13, 8);
+  // Yeux lumineux
+  ctx.fillStyle = eye;
+  ctx.fillRect(-4.5, -13, 2.6, 2.2);
+  ctx.fillRect(2.0, -13, 2.6, 2.2);
+  // Cheveux blonds en pointes
+  ctx.fillStyle = hair;
+  ctx.fillRect(-7, -21.5, 14, 6);          // masse principale
+  ctx.fillRect(-8.5, -24.5, 4, 5);          // pointes
+  ctx.fillRect(-2.5, -26.5, 4.5, 7);
+  ctx.fillRect(3.5, -24.5, 4, 5);
+  ctx.fillRect(8, -21, 2.6, 4);
+  ctx.fillStyle = hairLo;
+  ctx.fillRect(-7, -17.5, 5, 2.2);          // mèches sur le front
+  ctx.fillRect(1.5, -17.5, 4, 2.2);
+  ctx.restore();
+}
+function drawPlayer(x, y, dir, opts) {
+  opts = opts || {};
+  ctx.save();
+  ctx.translate(x, y);
+  const flip = Math.cos(dir) < 0 ? -1 : 1;      // miroir horizontal selon la direction
+  ctx.scale(flip, 1);
+  // Inclinaison avant pendant la ruée (projette le mouvement !)
+  const lean = (opts.lean == null ? 0 : opts.lean);
+  ctx.rotate(lean * 0.38);
+  if (opts.ghost) ctx.rotate(0);
+  drawPlayerShape(opts.alpha == null ? 1 : opts.alpha, !!opts.ghost, lean);
+  ctx.restore();
+}
+
+// ---------- Fantômes (frames dédoublées) ----------
+function drawGhosts() {
+  for (const g of ghosts) {
+    const a = 0.34 * (1 - g.t / g.life);
+    drawPlayer(g.x, g.y, g.dir, { alpha: a, ghost: true, lean: 1 });
+  }
+}
+
+// ---------- Ennemis (pixel art procédural) ----------
+function drawEnemy(e, t) {
+  const flick = e.spawnT > 0 ? (Math.sin(t * 34 + e.phase * 9) > 0 ? 1 : 0.25) : 1; // matérialisation glitch
+  const dieA  = e.state === 'dying' ? clamp(e.deathT / 0.55, 0, 1) : 1;
+  ctx.save();
+  ctx.translate(e.x, e.y);
+  ctx.globalAlpha = flick * dieA;
+
+  if (e.state === 'dying') {
+    // Désintégration : bandes horizontales décalées
+    const off = Math.sin(e.deathT * 55) * 6;
+    ctx.translate(off, 0);
+  }
+
+  if (e.type === 'grunt') {
+    // Gronde — acolyte voûté violet
+    ctx.fillStyle = '#1c0f2e';
+    ctx.fillRect(-11, -5, 22, 12);            // robe
+    ctx.fillRect(-8, -13, 16, 9);             // capuche
+    ctx.fillRect(-12, 7, 6, 4); ctx.fillRect(-3, 7, 6, 5); ctx.fillRect(6, 7, 6, 4); // pans déchirés
+    ctx.fillStyle = '#05030a';
+    ctx.fillRect(-6.5, -11.5, 13, 6);         // visage noyé d'ombre
+    ctx.fillStyle = '#c07bff';                // yeux
+    ctx.fillRect(-4.2, -9.6, 2.3, 2.3); ctx.fillRect(2.0, -9.6, 2.3, 2.3);
+    ctx.fillStyle = '#8a2bff';                // liseré
+    ctx.fillRect(-11, -5, 2, 12);
+  } else if (e.type === 'runner') {
+    // Spectre — flanc cyan émacié et penché
+    ctx.save();
+    ctx.rotate(0.18);
+    ctx.fillStyle = '#06262e';
+    ctx.fillRect(-10, -6, 20, 9);
+    ctx.fillRect(-7, -12, 13, 7);
+    // Crête balayée vers l'arrière
+    ctx.fillStyle = '#0b3a38';
+    ctx.fillRect(-13, -13, 7, 3); ctx.fillRect(-17, -11, 5, 2);
+    ctx.fillStyle = '#03100f';
+    ctx.fillRect(-5.5, -10.5, 11, 5);
+    ctx.fillStyle = '#4dfff0';
+    ctx.fillRect(-3.6, -9.2, 2.1, 2.1); ctx.fillRect(1.8, -9.2, 2.1, 2.1);
+    ctx.fillStyle = '#1c8a80';
+    ctx.fillRect(-10, -6, 2, 9);
+    ctx.restore();
+    // Traînées de vitesse du Spectre
+    ctx.globalAlpha *= 0.6;
+    ctx.strokeStyle = '#4dfff0'; ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(-12, -4); ctx.lineTo(-24, -6);
+    ctx.moveTo(-12, 0);  ctx.lineTo(-28, 0);
+    ctx.moveTo(-12, 4);  ctx.lineTo(-22, 6);
+    ctx.stroke();
+  } else {
+    // Sentinelle — masse ambrée avec égide (garde)
+    ctx.fillStyle = '#241a08';
+    ctx.fillRect(-13, -9, 26, 16);            // torse massif
+    ctx.fillRect(-10, -17, 20, 9);            // heaume
+    ctx.fillStyle = '#33240a';
+    ctx.fillRect(-16, -11, 7, 7);             // spalières
+    ctx.fillRect(9, -11, 7, 7);
+    ctx.fillStyle = '#050505';
+    ctx.fillRect(-7.5, -14.5, 15, 4.4);       // fente du heaume
+    ctx.fillStyle = '#ffc44d';                // lueur de la fente
+    ctx.fillRect(-7.5, -13.2, 15, 1.6);
+    // Église / égide devant : visible et menaçante
+    ctx.fillStyle = '#4a3510';
+    ctx.fillRect(-15, 1, 30, 6.5);
+    ctx.fillStyle = '#ffc44d';
+    ctx.fillRect(-15, 1, 30, 1.6);            // tranchant lumineux de l'égide
+    ctx.fillStyle = '#8a6a1c';
+    ctx.fillRect(-13, 7, 26, 4);
+  }
+  // Flash de matérialisation / de coup
+  if (e.spawnT > 0 || e.hitFlash > 0) {
+    ctx.globalAlpha = 0.5 * Math.max(e.spawnT > 0 ? flick : 0, e.hitFlash);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(-12, -18, 24, 30);
+  }
+  ctx.restore();
+  e.hitFlash = Math.max(0, (e.hitFlash || 0) - 0.05);
+}
+
+// ---------- Trajectoire en cours de tracé + marqueurs ----------
+function drawPathPreview(t) {
+  if (sketchPts.length < 1) return;
+  ctx.save();
+  // Ligne pointillée néon
+  ctx.strokeStyle = 'rgba(180,139,255,0.95)';
+  ctx.lineWidth = 3;
+  ctx.setLineDash([10, 8]);
+  ctx.lineDashOffset = -t * 60;
+  ctx.shadowColor = '#8a2bff'; ctx.shadowBlur = 12;
+  ctx.beginPath();
+  ctx.moveTo(sketchPts[0].x, sketchPts[0].y);
+  for (let i = 1; i < sketchPts.length; i++) ctx.lineTo(sketchPts[i].x, sketchPts[i].y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.shadowBlur = 0;
+
+  if (sketchLen >= MIN_PATH_LEN) {
+    const sampler = buildPathSampler(sketchPts);
+    // Marqueurs numérotés (preview) le long du tracé
+    const n = sketchLen < 230 ? 2 : (sketchLen < 400 ? 3 : 4);
+    const fracs = makeMarkerFractions(n);
+    for (const f of fracs) {
+      const s = sampler.sample(f);
+      drawMarkerDial(s.x, s.y, f * TOTAL_FRAMES, 1, t, true);
+    }
+    // Pointe de flèche à la fin
+    const end = sketchPts[sketchPts.length - 1];
+    const prev = sketchPts[Math.max(0, sketchPts.length - 4)];
+    const a = Math.atan2(end.y - prev.y, end.x - prev.x);
+    ctx.translate(end.x, end.y); ctx.rotate(a);
+    ctx.fillStyle = '#e6dcff';
+    ctx.beginPath(); ctx.moveTo(14, 0); ctx.lineTo(-6, -8); ctx.lineTo(-6, 8); ctx.closePath(); ctx.fill();
+  } else {
+    // Jauge de longueur minimale
+    const end = sketchPts[sketchPts.length - 1];
+    txt(Math.floor(sketchLen) + ' / ' + MIN_PATH_LEN, end.x, end.y - 18, 11, 'rgba(245,242,255,0.75)');
+  }
+  ctx.restore();
+
+  if (capFlash > 0) {
+    txt('LIMITE DE PROJECTION', W / 2, H - FILM_BAR_H - 66, 15, '#ffb3c2', 'center', 800);
+  }
+}
+
+function drawMarkerDial(x, y, frameNo, scale, t, preview) {
+  const pulse = 1 + Math.sin(t * 7 + frameNo * 1.7) * 0.12;
+  const r = 11 * (scale || 1) * pulse;
+  ctx.save();
+  ctx.translate(x, y);
+  // Diamant rotatif
+  ctx.rotate(Math.PI / 4);
+  ctx.strokeStyle = preview ? 'rgba(180,139,255,0.85)' : '#b48bff';
+  ctx.lineWidth = 2.4;
+  ctx.shadowColor = '#8a2bff'; ctx.shadowBlur = 10;
+  ctx.strokeRect(-r, -r, r * 2, r * 2);
+  ctx.shadowBlur = 0;
+  ctx.rotate(-Math.PI / 4);
+  // Numéro de frame cible
+  ctx.font = '800 10px ui-monospace, monospace';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#e6dcff';
+  ctx.fillText(String(Math.round(frameNo)), 0, 0.5);
+  ctx.restore();
+}
+
+function drawExecMarkers(t) {
+  if (!exec) return;
+  const cf = currentFrame();
+  for (const m of exec.markers) {
+    const s = exec.sampler.sample(m.frac);
+    if (m.result) {
+      // Marqueur résolu : coche / croix dégressive
+      m.fadeT = Math.max(0, m.fadeT);
+      const a = clamp(m.fadeT, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.font = '900 22px ui-monospace, monospace';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      if (m.result === 'MISS') { ctx.fillStyle = COL.red; ctx.fillText('✕', s.x, s.y); }
+      else { ctx.fillStyle = m.result === 'PERFECT' ? COL.gold : COL.green; ctx.fillText('✓', s.x, s.y); }
+      ctx.restore();
+      continue;
+    }
+    drawMarkerDial(s.x, s.y, m.frame, 1 + m.pop * 0.8, t, false);
+    // Anneau d'approche qui se referme sur la frame cible
+    const diff = m.frame - cf;                  // > 0 : pas encore arrivé
+    if (diff < 2.6 && diff > -goodWin()) {
+      const rr = lerp(11, 56, clamp(diff / 2.6, 0, 1));
+      let col = '#7a5cff';
+      if (Math.abs(diff) <= perfectWin()) col = COL.gold;
+      else if (Math.abs(diff) <= goodWin()) col = COL.cyanDim;
+      ctx.save();
+      ctx.globalAlpha = 0.95;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = Math.abs(diff) <= perfectWin() ? 3.6 : 2.2;
+      ctx.shadowColor = col; ctx.shadowBlur = 14;
+      ctx.beginPath(); ctx.arc(s.x, s.y, rr, 0, TAU); ctx.stroke();
+      ctx.restore();
+    }
+  }
+}
+
+// ---------- Particules ----------
+function drawParticles() {
+  for (const p of particles) {
+    const a = clamp(1 - p.t / p.life, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = a;
+    if (p.kind === 'pixel') {
+      ctx.fillStyle = p.color;
+      ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+    } else if (p.kind === 'slice') {
+      ctx.fillStyle = p.color;
+      ctx.shadowColor = p.color; ctx.shadowBlur = 8;
+      ctx.fillRect(p.x - p.w / 2, p.y - p.h / 2, p.w, p.h);
+    } else if (p.kind === 'slash') {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 3.2 * a + 0.6;
+      ctx.shadowColor = '#cfe6ff'; ctx.shadowBlur = 12;
+      const dx = Math.cos(p.angle) * p.len * (1 - p.t / p.life * 0.45);
+      const dy = Math.sin(p.angle) * p.len * (1 - p.t / p.life * 0.45);
+      ctx.beginPath(); ctx.moveTo(p.x - dx, p.y - dy); ctx.lineTo(p.x + dx, p.y + dy); ctx.stroke();
+    } else if (p.kind === 'streak') {
+      ctx.strokeStyle = p.color;
+      ctx.lineWidth = 2;
+      ctx.shadowColor = p.color; ctx.shadowBlur = 6;
+      const l = p.len;
+      const m = Math.max(1, Math.hypot(p.vx, p.vy));
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(p.x + (p.vx / m) * l, p.y + (p.vy / m) * l);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+
+function drawFloaters() {
+  for (const f of floaters) {
+    const a = clamp(1 - f.t / f.life, 0, 1);
+    const pop = f.t < 0.12 ? easeOutCubic(f.t / 0.12) : 1;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.translate(f.x, f.y);
+    ctx.scale(0.6 + 0.4 * pop, 0.6 + 0.4 * pop);
+    if (f.chromatic) {
+      ctx.font = '900 ' + f.size + 'px "Arial Black", Impact, sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#ff2ea6'; ctx.fillText(f.text, -1.8, 1.2);
+      ctx.fillStyle = '#22e6ff'; ctx.fillText(f.text, 1.8, -1.2);
+      ctx.fillStyle = f.color;   ctx.fillText(f.text, 0, 0);
+    } else {
+      ctx.font = '800 ' + f.size + 'px ui-monospace, monospace';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(5,3,8,0.85)';
+      ctx.strokeText(f.text, 0, 0);
+      ctx.fillStyle = f.color; ctx.fillText(f.text, 0, 0);
+    }
+    ctx.restore();
+  }
+}
+
+// ---------- HUD ----------
+function drawHUD(t) {
+  // SCORE (haut-gauche)
+  txt('SCORE', 18, FILM_BAR_H + 20, 10, '#8f7bff', 'left', 700);
+  txt(String(score).padStart(6, '0'), 18, FILM_BAR_H + 42, 24, COL.white, 'left', 800);
+  // VAGUE (haut-droite)
+  txt('VAGUE', W - 18, FILM_BAR_H + 20, 10, '#8f7bff', 'right', 700);
+  txt(String(wave).padStart(2, '0'), W - 18, FILM_BAR_H + 42, 24, COL.white, 'right', 800);
+  // Éliminations (sous la vague)
+  txt('ÉLIMINATIONS ' + kills, W - 18, FILM_BAR_H + 64, 10, 'rgba(245,242,255,0.5)', 'right', 700);
+
+  // --- Centre : selon l'état ---
+  if (state === STATE.EXECUTING && exec) {
+    const cf = Math.min(TOTAL_FRAMES, Math.floor(currentFrame()) + 1);
+    // Compteur de photogrammes façon caméra
+    txt('FRAME', W / 2, FILM_BAR_H + 16, 10, '#8f7bff', 'center', 700);
+    txt(cf + ' / 24', W / 2, FILM_BAR_H + 44, 34, COL.white, 'center', 800);
+    // Barre de progression de la projection
+    const bw = 240, p = clamp(exec.t / EXEC_DURATION, 0, 1);
+    ctx.fillStyle = 'rgba(138,43,255,0.25)';
+    ctx.fillRect(W / 2 - bw / 2, FILM_BAR_H + 66, bw, 4);
+    ctx.fillStyle = COL.violet;
+    ctx.fillRect(W / 2 - bw / 2, FILM_BAR_H + 66, bw * p, 4);
+  } else if (state === STATE.PLANNING) {
+    txt('TEMPS ARRÊTÉ', W / 2, FILM_BAR_H + 18, 15, COL.cyanDim, 'center', 800);
+    txt('la pellicule vous attend', W / 2, FILM_BAR_H + 36, 9, 'rgba(110,243,255,0.55)', 'center', 400);
+    // Jauge de focus
+    const bw = 220, p = clamp(focus / PLAN_FOCUS, 0, 1);
+    ctx.fillStyle = 'rgba(110,243,255,0.16)';
+    ctx.fillRect(W / 2 - bw / 2, FILM_BAR_H + 48, bw, 5);
+    ctx.fillStyle = p > 0.3 ? COL.cyan : COL.red;
+    ctx.fillRect(W / 2 - bw / 2, FILM_BAR_H + 48, bw * p, 5);
+    txt('FOCUS', W / 2 - bw / 2 - 8, FILM_BAR_H + 50, 9, 'rgba(110,243,255,0.7)', 'right', 700);
+  } else if (state === STATE.STUN) {
+    txt('PROJECTION CASSÉE', W / 2, FILM_BAR_H + 20, 17, COL.red, 'center', 900);
+    txt('vulnérable…', W / 2, FILM_BAR_H + 40, 11, '#ffb3c2', 'center', 700);
+  }
+
+  // --- Combo (bas-gauche) ---
+  if (combo >= 2) {
+    const pop = 1 + comboPop * 0.55;
+    const col = combo >= 8 ? '#ff2ea6' : combo >= 5 ? '#ffb03a' : COL.gold;
+    ctx.save();
+    ctx.translate(20, H - FILM_BAR_H - 30);
+    ctx.scale(pop, pop);
+    txt('COMBO', 0, -12, 10, '#8f7bff', 'left', 700);
+    txt('×' + combo, 0, 12, 30, col, 'left', 900);
+    ctx.restore();
+  }
+
+  // --- Aides contextuelles (bas-centre) ---
+  let hint = null;
+  if (state === STATE.PLANNING) {
+    hint = sketching ? null : 'Maintenez le clic et tracez une trajectoire — relâchez pour projeter';
+  } else if (state === STATE.EXECUTING) {
+    hint = 'CLIC ou ESPACE quand l’anneau se referme sur un reticle';
+  } else if (state === STATE.STUN) {
+    hint = 'Survivez…';
+  }
+  if (hintFlash) { txt(hintFlash.text, W / 2, H - FILM_BAR_H - 18, 12, '#ffb3c2', 'center', 800, null, clamp(hintFlash.t, 0, 1)); }
+  else if (hint)  { txt(hint, W / 2, H - FILM_BAR_H - 18, 12, 'rgba(245,242,255,0.62)', 'center', 600); }
+}
+
+// ---------- Effets de pellicule (grain, scanlines, rayures, vignette) ----------
+function drawFilmOverlay(t) {
+  // Scanlines
+  if (scanPattern) { ctx.save(); ctx.globalAlpha = 0.55; ctx.fillStyle = scanPattern; ctx.fillRect(0, 0, W, H); ctx.restore(); }
+  // Rayures verticales occasionnelles
+  for (const s of scratches) {
+    const a = 0.14 * (s.t / 0.42);
+    ctx.fillStyle = 'rgba(245,242,255,' + a.toFixed(3) + ')';
+    ctx.fillRect(s.x + Math.sin(t * 30) * 1.5, FILM_BAR_H, 1.2, H - FILM_BAR_H * 2);
+  }
+  // Grain argentique
+  ctx.save();
+  for (let i = 0; i < 70; i++) {
+    ctx.globalAlpha = Math.random() * 0.10;
+    ctx.fillStyle = Math.random() < 0.5 ? '#ffffff' : '#000000';
+    ctx.fillRect(Math.random() * W, Math.random() * H, 1.6, 1.6);
+  }
+  ctx.restore();
+  // Vignette
+  if (vignetteGrad) { ctx.fillStyle = vignetteGrad; ctx.fillRect(0, 0, W, H); }
+}
+
+// ---------- Toast global : flashes ----------
+function drawFlashes() {
+  if (flashWhite > 0) {
+    ctx.fillStyle = 'rgba(255,255,255,' + (flashWhite * 0.85).toFixed(3) + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+  if (flashViolet > 0) {
+    ctx.fillStyle = 'rgba(138,43,255,' + (flashViolet * 0.5).toFixed(3) + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+// ---------- Rendu de la scène de jeu ----------
+function drawScene(t) {
+  // Ombres portées néon sous les entités
+  const shadow = (x, y, r) => {
+    ctx.save(); ctx.globalAlpha = 0.4;
+    ctx.fillStyle = '#000000';
+    ctx.beginPath(); ctx.ellipse(x, y + 17, r, r * 0.34, 0, 0, TAU); ctx.fill();
+    ctx.restore();
+  };
+
+  drawGhosts();
+
+  // Trajectoire en cours de tracé (sous les entités)
+  if (state === STATE.PLANNING) drawPathPreview(t);
+  if (state === STATE.EXECUTING) drawExecMarkers(t);
+
+  for (const e of enemies) shadow(e.x, e.y, e.r + 4);
+  for (const e of enemies) drawEnemy(e, t);
+
+  if (player) {
+    // Ombre du joueur (clignote en STUN)
+    shadow(player.x, player.y, 17);
+    const flicker = state === STATE.STUN ? (Math.sin(t * 26) > 0 ? 0.45 : 1) : 1;
+    drawPlayer(player.x, player.y, player.dir, { lean: player.lean, alpha: flicker });
+    // Aura de "projection imminente" en planning
+    if (state === STATE.PLANNING) {
+      const a = 0.35 + 0.25 * Math.sin(t * 3.2);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.strokeStyle = COL.violet; ctx.lineWidth = 2;
+      ctx.shadowColor = COL.violet; ctx.shadowBlur = 18;
+      ctx.beginPath(); ctx.arc(player.x, player.y - 2, 30 + Math.sin(t * 3.2) * 3, 0, TAU); ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  drawParticles();
+  drawFloaters();
+}
+
+// ---------- Écran titre ----------
+function drawTitle(t) {
+  drawBackground(t);
+
+  // Démonstration : un spectre de combattant traverse l'écran en projection
+  const cycle = t % 3.4;
+  if (cycle < 1.0) {
+    const p = easeOutCubic(cycle / 1.0);
+    const x0 = -80, x1 = W + 80;
+    const px = lerp(x0, x1, p);
+    const py = H * 0.60 + Math.sin(p * Math.PI * 2.2) * 40;
+    for (let i = 1; i <= 5; i++) {
+      const gp = clamp(p - i * 0.035, 0, 1);
+      drawPlayer(lerp(x0, x1, gp), H * 0.60 + Math.sin(gp * Math.PI * 2.2) * 40, 0,
+                 { alpha: 0.10 + 0.06 * (6 - i), ghost: true, lean: 1 });
+    }
+    drawPlayer(px, py, 0, { lean: 1, alpha: 0.95 });
+  }
+
+  // Cadre film autour de la scène de titre
+  txt('— UNE NUIT À TOKYO · 03:12 AM —', W / 2, FILM_BAR_H + 14, 10, 'rgba(180,139,255,0.65)', 'center', 700);
+
+  // Logo
+  const jy = H * 0.225;
+  const titleSize = Math.min(88, W * 0.105, H * 0.17);
+  const big24 = Math.min(128, W * 0.155, H * 0.26);
+  // Jitter de glitch occasionnel
+  const gl = Math.random() < 0.06 ? rand(-4, 4) : 0;
+  txtChromatic('PROJECTION', W / 2 + gl, jy, titleSize, '"Arial Black", Impact, sans-serif');
+  // Le "24" géant néon
+  const y24 = jy + big24 * 0.72;
+  const g2 = ctx.createLinearGradient(0, y24 - big24 * 0.6, 0, y24 + big24 * 0.6);
+  g2.addColorStop(0, '#e6dcff'); g2.addColorStop(0.35, '#b48bff');
+  g2.addColorStop(0.75, '#8a2bff'); g2.addColorStop(1, '#3d1a78');
+  ctx.save();
+  ctx.font = '900 ' + big24 + 'px "Arial Black", Impact, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.shadowColor = '#8a2bff'; ctx.shadowBlur = 44;
+  ctx.fillStyle = g2;
+  ctx.fillText('24', W / 2, y24);
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(230,220,255,0.5)';
+  ctx.strokeText('24', W / 2, y24);
+  ctx.restore();
+  txt('P R O J E C T I O N   S O R C E R Y', W / 2, y24 + big24 * 0.62, 12, 'rgba(110,243,255,0.85)', 'center', 600);
+
+  // Instructions
+  const iy = H * 0.605, lh = clamp(H * 0.042, 15, 22);
+  txt('1 — Tracez la trajectoire pendant que le temps est arrêté (souris / doigt)', W / 2, iy, 12.5, '#d8ccff', 'center', 600);
+  txt('2 — Relâchez, puis cliquez (ou ESPACE) sur chaque reticle quand l’anneau se referme', W / 2, iy + lh, 12.5, '#d8ccff', 'center', 600);
+  txt('3 — Toucher un ennemi pendant la projection = mort instantanée · PERFECT brise les Sentinelles', W / 2, iy + lh * 2, 11, '#b9a8e8', 'center', 600);
+
+  // Meilleur score en mémoire
+  if (bestScore > 0) txt('MEILLEUR SCORE : ' + String(bestScore).padStart(6, '0'), W / 2, iy + lh * 3 + 4, 11.5, COL.gold, 'center', 800);
+
+  // Bouton COMMENCER (pulsant)
+  const b = mainButtonRect();
+  const pulse = 0.75 + 0.25 * Math.sin(t * 3.4);
+  const hover = mouseX >= b.x && mouseX <= b.x + b.w && mouseY >= b.y && mouseY <= b.y + b.h;
+  ctx.save();
+  ctx.globalAlpha = pulse;
+  ctx.shadowColor = hover ? '#b48bff' : '#8a2bff'; ctx.shadowBlur = hover ? 30 : 18;
+  roundRectPath(b.x, b.y, b.w, b.h, 6);
+  ctx.fillStyle = hover ? 'rgba(138,43,255,0.34)' : 'rgba(138,43,255,0.18)';
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 2; ctx.strokeStyle = hover ? '#e6dcff' : '#8a2bff';
+  roundRectPath(b.x, b.y, b.w, b.h, 6); ctx.stroke();
+  // Coins de cadre photo
+  ctx.strokeStyle = '#b48bff'; ctx.lineWidth = 3;
+  const c = 12;
+  [[b.x, b.y, 1, 1], [b.x + b.w, b.y, -1, 1], [b.x, b.y + b.h, 1, -1], [b.x + b.w, b.y + b.h, -1, -1]].forEach(function (corner) {
+    const cx = corner[0], cy = corner[1], sx = corner[2], sy = corner[3];
+    ctx.beginPath(); ctx.moveTo(cx + sx * c, cy); ctx.lineTo(cx, cy); ctx.lineTo(cx, cy + sy * c); ctx.stroke();
+  });
+  ctx.restore();
+  txt('COMMENCER LA PROJECTION', W / 2, b.y + b.h / 2, 16, hover ? '#ffffff' : '#d8ccff', 'center', 800);
+}
+
+// ---------- Bannière de vague / purge ----------
+function drawWaveBanner(t) {
+  const a = clamp(bannerT / 0.4, 0, 1) * clamp((state === STATE.WAVE_INTRO ? (1.7 - bannerT) : (2.1 - bannerT)) / 0.25 + 0.2, 0, 1);
+  ctx.save();
+  ctx.globalAlpha = a;
+  const isClear = state === STATE.WAVE_CLEAR;
+  // Filets horizontaux
+  ctx.fillStyle = 'rgba(138,43,255,0.5)';
+  ctx.fillRect(W * 0.16, H * 0.27, W * 0.68, 2);
+  ctx.fillRect(W * 0.16, H * 0.27 + 84, W * 0.68, 2);
+  txt(isClear ? 'V A G U E   P U R G É E' : 'V A G U E', W / 2, H * 0.27 + 18, 13, '#8f7bff', 'center', 700);
+  const big = isClear ? '+' + waveClearBonus : String(wave).padStart(2, '0');
+  txt(big, W / 2, H * 0.27 + 46, 46, isClear ? COL.gold : COL.white, 'center', 900, '"Arial Black", Impact, sans-serif');
+  if (isClear) {
+    txt('la pellicule se rembobine…', W / 2, H * 0.27 + 100, 12, 'rgba(216,204,255,0.85)', 'center', 600);
+  } else {
+    let sub = 'les ombres se referment…';
+    if (wave === 2) sub = 'nouveaux ennemis : les SPECTRES (rapides)';
+    if (wave === 4) sub = 'nouvelles ennemies : les SENTINELLES — seul un PERFECT les brise';
+    if (wave >= 5)  sub = 'fenêtres de timing resserrées';
+    txt(sub, W / 2, H * 0.27 + 100, 12, 'rgba(216,204,255,0.85)', 'center', 600);
+  }
+  ctx.restore();
+}
+
+// ---------- Écran Game Over ----------
+function drawGameOver(t) {
+  // Voile sombre sanglant
+  ctx.fillStyle = 'rgba(10,2,8,0.72)';
+  ctx.fillRect(0, 0, W, H);
+  const cy = H * 0.115;
+  const goSize = Math.min(80, W * 0.1, H * 0.14);
+  txt('L A   P E L L I C U L E   S E   D É C H I R E', W / 2, cy, 10.5, '#ff8ba0', 'center', 700);
+  const gl = Math.random() < 0.08 ? rand(-5, 5) : 0;
+  txtChromatic('GAME OVER', W / 2 + gl, cy + goSize * 0.68, goSize, '"Arial Black", Impact, sans-serif');
+
+  // Panneau de statistiques
+  const pw = Math.min(430, W - 60), ph = 128;
+  const px = W / 2 - pw / 2, py = cy + goSize * 1.28;
+  ctx.save();
+  roundRectPath(px, py, pw, ph, 8);
+  ctx.fillStyle = 'rgba(20,10,46,0.78)'; ctx.fill();
+  ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(138,43,255,0.55)'; ctx.stroke();
+  ctx.restore();
+  const row = (label, value, yy, color) => {
+    txt(label, px + 30, yy, 10.5, '#8f7bff', 'left', 700);
+    txt(value, px + pw - 30, yy, 13.5, color || COL.white, 'right', 800);
+  };
+  row('SCORE FINAL',    String(score).padStart(6, '0'), py + 24,  COL.white);
+  row('VAGUE ATTEINTE', String(wave),                  py + 52,  COL.cyanDim);
+  row('ÉLIMINATIONS',   String(kills),                 py + 80,  COL.lavender);
+  row('MEILLEUR COMBO', '×' + bestCombo,               py + 108, COL.gold);
+
+  // Record éventuel
+  const recordY = py + ph + 24;
+  if (newRecord) {
+    const a = 0.6 + 0.4 * Math.sin(t * 6);
+    txt('★  NOUVEAU RECORD  ★', W / 2, recordY, 17, 'rgba(255,215,90,' + a.toFixed(3) + ')', 'center', 900);
+  } else if (bestScore > 0) {
+    txt('MEILLEUR SCORE : ' + String(bestScore).padStart(6, '0'), W / 2, recordY, 11, 'rgba(255,215,90,0.65)', 'center', 700);
+  }
+
+  // Bouton REJOUER
+  const b = mainButtonRect();
+  const hover = mouseX >= b.x && mouseX <= b.x + b.w && mouseY >= b.y && mouseY <= b.y + b.h;
+  ctx.save();
+  ctx.shadowColor = hover ? '#ff4d6a' : '#8a2bff'; ctx.shadowBlur = hover ? 26 : 16;
+  roundRectPath(b.x, b.y, b.w, b.h, 6);
+  ctx.fillStyle = hover ? 'rgba(255,77,106,0.26)' : 'rgba(138,43,255,0.18)';
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 2; ctx.strokeStyle = hover ? '#ffb3c2' : '#8a2bff';
+  roundRectPath(b.x, b.y, b.w, b.h, 6); ctx.stroke();
+  ctx.restore();
+  txt('REJOUER', W / 2, b.y + b.h / 2, 17, hover ? '#ffffff' : '#d8ccff', 'center', 800);
+  txt('ESPACE / ENTRÉE', W / 2, b.y + b.h + 15, 9, 'rgba(245,242,255,0.4)', 'center', 600);
+}
+
+// ---------- Rendu principal ----------
+function render(now) {
+  const t = now / 1000;
+  ctx.save();
+
+  // Tremblement d'écran
+  if (shake > 0.2) {
+    ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+  }
+
+  const frameNo = state === STATE.EXECUTING && exec
+    ? Math.min(TOTAL_FRAMES, Math.floor(currentFrame()) + 1)
+    : (state === STATE.PLANNING ? 0 : (Math.floor(t * 12) % 24 + 1));
+
+  if (state === STATE.TITLE) {
+    drawTitle(t);
+    drawFilmBars(t, 2401);
+    drawFilmOverlay(t);
+    ctx.restore();
+    return;
+  }
+
+  // Scène de jeu
+  drawBackground(t);
+  if (state !== STATE.GAMEOVER) drawScene(t);
+  else {
+    drawGhosts(); drawParticles(); drawFloaters(); // débris persistants
+  }
+  drawFilmBars(t, frameNo);
+  drawFilmOverlay(t);
+  drawFlashes();
+  if (state !== STATE.GAMEOVER) drawHUD(t);
+  if (state === STATE.WAVE_INTRO || state === STATE.WAVE_CLEAR) drawWaveBanner(t);
+  if (state === STATE.GAMEOVER) drawGameOver(t);
+
+  ctx.restore();
+}
+
+/* ==========================================================================
+   L. BOUCLE PRINCIPALE — requestAnimationFrame + delta time
+   ========================================================================== */
+let lastTime = 0;
+function loop(now) {
+  requestAnimationFrame(loop);
+  if (!lastTime) lastTime = now;
+  let dt = (now - lastTime) / 1000;
+  lastTime = now;
+  dt = clamp(dt, 0, 0.05);                 // clamp anti-onglet en arrière-plan
+  shake = Math.max(0, shake - 26 * dt);
+
+  // Freeze frame (hitstop) : le monde s'arrête, le rendu continue
+  if (hitstop > 0) {
+    hitstop -= dt;
+  } else {
+    update(dt);
+  }
+  render(now);
+}
+
+// Amorçage
+player = makePlayer();
+initDust();
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
